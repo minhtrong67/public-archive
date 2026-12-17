@@ -1,0 +1,166 @@
+function Invoke-FastCommit {
+    param(
+        [Parameter(Position = 0)]
+        [string]$Model = "qwen2.5-coder:1.5b",
+
+        [Alias("s")]
+        [switch]$Select
+    )
+
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+
+    $modelsPath = "D:\Ollama\models"
+    $ollamaExe = "D:\Ollama\ollama.exe"
+    $env:OLLAMA_MODELS = $modelsPath
+
+    if ([Environment]::GetEnvironmentVariable("OLLAMA_MODELS", "User") -ne $modelsPath) {
+        [Environment]::SetEnvironmentVariable("OLLAMA_MODELS", $modelsPath, "User")
+    }
+
+    # 1. Khởi động ollama.exe serve với biến môi trường được truyền trực tiếp
+    if (-not (Get-Process "ollama*" -ErrorAction SilentlyContinue)) {
+        Write-Host "Đang khởi động Ollama ngầm..." -ForegroundColor DarkGray
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ollamaExe
+        $psi.Arguments = "serve"
+        $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $psi.CreateNoWindow = $true
+        $psi.UseShellExecute = $false
+        $psi.EnvironmentVariables["OLLAMA_MODELS"] = $modelsPath
+        [System.Diagnostics.Process]::Start($psi) | Out-Null
+
+        $maxWait = 20
+        while ($maxWait -gt 0 -and -not (Test-NetConnection -ComputerName 127.0.0.1 -Port 11434 -InformationLevel Quiet -WarningAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 500
+            $maxWait--
+        }
+    }
+
+    # 2. Lấy danh sách model từ D:\Ollama\ollama.exe
+    $installedModels = @(& $ollamaExe list | Select-Object -Skip 1 | ForEach-Object {
+        if ($_ -match '^(\S+)\s+\S+\s+(\d+(?:\.\d+)?\s+[KMGTP]?B)') {
+            [PSCustomObject]@{
+                Name = $matches[1]
+                Size = $matches[2]
+            }
+        }
+    })
+
+    if ($installedModels.Count -eq 0) {
+        Write-Host "Không tìm thấy model nào trong '$modelsPath'!" -ForegroundColor Red
+        return
+    }
+
+    if ($Select) {
+        Write-Host "Danh sách model hiện có:" -ForegroundColor Cyan
+        for ($i = 0; $i -lt $installedModels.Count; $i++) {
+            $m = $installedModels[$i]
+            Write-Host "  [$($i + 1)] $($m.Name) " -NoNewline
+            Write-Host "($($m.Size))" -ForegroundColor DarkGray
+        }
+
+        $choice = Read-Host "Chọn số thứ tự (Enter để dùng mặc định: $Model)"
+        if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $installedModels.Count) {
+            $Model = $installedModels[[int]$choice - 1].Name
+        }
+    } elseif ($installedModels.Name -notcontains $Model) {
+        Write-Host "Lỗi: Model [$Model] không có sẵn trên ổ D." -ForegroundColor Red
+        Write-Host "Các model đang có: $($installedModels.Name -join ', ')" -ForegroundColor Yellow
+        return
+    }
+
+    # 3. Tự động git add -A nếu chưa stage
+    $allStats = git diff --cached --stat
+    if ([string]::IsNullOrWhiteSpace($allStats)) {
+        git add -A
+        $allStats = git diff --cached --stat
+    }
+
+    if ([string]::IsNullOrWhiteSpace($allStats)) {
+        Write-Host "Không có thay đổi nào để commit!" -ForegroundColor Yellow
+        return
+    }
+
+    # 4. Lọc file rác khỏi danh sách gửi AI
+    $filteredStats = $allStats | Where-Object { 
+        $_ -notmatch '\.(lock|png|jpg|jpeg|svg|ico|webp|ttf|woff2?)\s' -and 
+        $_ -notmatch '(package-lock\.json|pnpm-lock\.yaml|Cargo\.lock)' 
+    }
+    if (-not $filteredStats) { $filteredStats = $allStats }
+    $stats = ($filteredStats | Select-Object -First 30) -join "`n"
+
+    # Lấy thêm 100 dòng code thay đổi thực tế (bỏ qua file lock/ảnh/font)
+    $diffCode = (git diff --cached --unified=1 -- . ':!*.lock' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.svg' ':!*.ico' ':!*.webp' ':!*.ttf' ':!*.woff*' ':!package-lock.json' ':!pnpm-lock.yaml' ':!Cargo.lock' | Select-Object -First 100) -join "`n"
+
+    # 5. Tạo commit message nhiều dòng
+    Write-Host "Đang tạo commit message bằng [$Model]..." -ForegroundColor Cyan
+    $eFeat     = [char]::ConvertFromUtf32(0x2728)
+    $eFix      = [char]::ConvertFromUtf32(0x1F41B)
+    $eRefactor = [char]::ConvertFromUtf32(0x267B) + [char]0xFE0F
+    $eStyle    = [char]::ConvertFromUtf32(0x1F484)
+    $eDocs     = [char]::ConvertFromUtf32(0x1F4DD)
+    $eChore    = [char]::ConvertFromUtf32(0x1F527)
+
+    $prompt = @"
+Generate a git commit message with a subject line and a bulleted body based on the changes below.
+
+Rules:
+1. Line 1 (Subject): <emoji> <type>: <imperative summary> (under 60 chars, no period).
+2. Line 2: Must be completely blank.
+3. Line 3+ (Body): 2 to 4 concise bullet points starting with "- " explaining the key changes.
+4. Choose ONLY ONE prefix for Line 1 from:
+   - $eFeat feat: (new feature)
+   - $eFix fix: (bug fix)
+   - $eRefactor refactor: (code restructuring)
+   - $eStyle style: (UI, CSS, formatting)
+   - $eDocs docs: (documentation, README)
+   - $eChore chore: (config, dependencies, build)
+5. Use imperative mood (e.g., "add", "fix", "update").
+6. Output ONLY the commit message. No quotes, no markdown code blocks, no intro/outro text.
+
+Example output:
+$eFeat feat: add user authentication flow
+
+- implement login and registration UI components
+- add JWT token validation middleware
+- update auth state management store
+
+Diff stats:
+$stats
+
+Code changes:
+$diffCode
+"@
+
+    $raw = & $ollamaExe run $Model $prompt | Out-String
+
+    # Làm sạch chuỗi nhưng giữ nguyên định dạng nhiều dòng
+    $msg = $raw.Trim()
+    $msg = $msg -replace '(?s)^```[a-zA-Z]*\(\r?\n\vert{}\r\)?\n```$', ''
+    $msg = $msg -replace '^["'']|["'']$', ''
+    $msg = ($msg -replace "`r`n", "`n").Trim()
+
+    if ([string]::IsNullOrWhiteSpace($msg)) {
+        Write-Host "Không nhận được phản hồi từ Ollama!" -ForegroundColor Red
+        return
+    }
+
+    # 6. Xác nhận Commit và Push
+    Write-Host "`nGợi ý commit:" -ForegroundColor Cyan
+    Write-Host "----------------------------------------" -ForegroundColor DarkGray
+    Write-Host $msg -ForegroundColor Green
+    Write-Host "----------------------------------------" -ForegroundColor DarkGray
+    
+    $confirm = Read-Host "Nhấn Enter để Commit & Push (gõ 'c' chỉ Commit, 'n' để hủy)"
+    
+    if ($confirm -eq "") {
+        git commit -m "$msg"
+        git push
+    } elseif ($confirm -eq "c") {
+        git commit -m "$msg"
+    } else {
+        Write-Host "Đã hủy." -ForegroundColor Yellow
+    }
+}
+Set-Alias -Name aic -Value Invoke-FastCommit
