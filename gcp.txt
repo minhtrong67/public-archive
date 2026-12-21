@@ -1,0 +1,171 @@
+function gcp {
+    param(
+        [switch]$zip
+    )
+
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+
+    Write-Host "`n🚀 BẮT ĐẦU QUY TRÌNH COMMIT VỚI GITHUB COPILOT" -ForegroundColor Cyan
+    Write-Host "────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+    # Bước 1: Kiểm tra thay đổi, loại trừ *.exe, *.msix và xử lý cờ --zip
+    Write-Host "[1/4] 📦 Kiểm tra & gom các file thay đổi..." -ForegroundColor White
+
+    $allChanged = @(git status --porcelain 2>$null | ForEach-Object {
+        $line = $_.Substring(3).Trim('"')
+        if ($line -match ' -> ') { ($line -split ' -> ')[1] } else { $line }
+    })
+
+    $ignoredBinaries = @($allChanged | Where-Object { $_ -match '\.(exe|msix)$' })
+    $zipFiles = @($allChanged | Where-Object { $_ -match '\.zip$' })
+
+    if ($ignoredBinaries.Count -gt 0) {
+        Write-Host "      ⏭️ Bỏ qua $($ignoredBinaries.Count) file cài đặt (.exe/.msix)." -ForegroundColor DarkGray
+    }
+
+    if ($zipFiles.Count -gt 0 -and -not $zip) {
+        Write-Host "      ⚠️ Phát hiện $($zipFiles.Count) file .zip (đang bỏ qua). Dùng 'gcp --zip' nếu muốn đẩy kèm." -ForegroundColor Yellow
+    }
+
+    # Reset staging cũ để lọc chính xác theo quy tắc hiện tại
+    git reset 2>$null | Out-Null
+
+    # Stage toàn bộ file trừ *.exe, *.msix (và trừ *.zip nếu không bật cờ --zip)
+    $addArgs = @("add", "--all", "--", ".", ":!*.exe", ":!*.msix")
+    if (-not $zip) {
+        $addArgs += ":!*.zip"
+    }
+    & git @addArgs 2>$null
+
+    # Lấy danh sách file kèm trạng thái (A: Thêm mới, M: Sửa, D: Xóa)
+    $stagedEntries = @(git diff --cached --name-status 2>$null)
+    if ($stagedEntries.Count -eq 0) {
+        Write-Host "      ⚠️ Không có file hợp lệ nào để commit." -ForegroundColor Yellow
+        return
+    }
+
+    Write-Host "      ✔ Đã stage $($stagedEntries.Count) file:" -ForegroundColor DarkGray
+    $maxShow = 8
+    $stagedEntries | Select-Object -First $maxShow | ForEach-Object {
+        $parts = $_ -split "`t", 2
+        $status = $parts[0].Substring(0, 1)
+        $filePath = $parts[1]
+
+        switch ($status) {
+            "A" { $icon = "+"; $color = "Green" }
+            "D" { $icon = "-"; $color = "Red" }
+            "R" { $icon = "»"; $color = "Cyan" }
+            default { $icon = "~"; $color = "Yellow" }
+        }
+        Write-Host "        $icon " -NoNewline -ForegroundColor $color
+        Write-Host $filePath -ForegroundColor Gray
+    }
+
+    if ($stagedEntries.Count -gt $maxShow) {
+        Write-Host "        ... và $($stagedEntries.Count - $maxShow) file khác" -ForegroundColor DarkGray
+    }
+
+    # Bước 2: Thu thập thống kê & diff (luôn loại nội dung nhị phân của .zip khỏi codeDiff)
+    $shortStat = git diff --cached --shortstat 2>$null
+    Write-Host "[2/4] 🔍 Phân tích thay đổi" -NoNewline -ForegroundColor White
+    if ($shortStat) { Write-Host " ($($shortStat.Trim()))" -NoNewline -ForegroundColor DarkGray }
+    Write-Host "..." -ForegroundColor White
+
+    $stats = (git diff --cached --stat 2>$null | Where-Object {
+        $_ -notmatch '\.(lock|png|jpg|jpeg|svg|ico|webp|ttf|woff2?)\s' -and $_ -notmatch '(package-lock\.json|pnpm-lock\.yaml|Cargo\.lock)'
+    } | Select-Object -First 30) -join "`n"
+
+    $codeDiff = (git diff --cached --unified=1 -- . ':!*.lock' ':!*.zip' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.svg' ':!*.ico' ':!*.webp' ':!*.ttf' ':!*.woff*' ':!package-lock.json' ':!pnpm-lock.yaml' ':!Cargo.lock' 2>$null | Select-Object -First 120) -join "`n"
+
+    $prompt = @"
+Generate a clean, standard Git commit message based on the changes below.
+
+Strict Rules:
+1. Line 1 (Subject): <gitmoji> <type>(<optional-scope>): <imperative summary> (under 60 chars, lowercase, no period).
+   Allowed types & gitmojis:
+   - ✨ feat: new feature
+   - 🐛 fix: bug fix
+   - ♻️ refactor: code restructuring
+   - 💄 style: UI, CSS, formatting
+   - 📝 docs: documentation
+   - 📦 chore: archive, zip, assets, build
+   - 🔧 chore: config, dependencies
+2. Line 2: Must be completely blank.
+3. Line 3+ (Body): 2 to 4 concise bullet points starting with "- " summarizing the key changes.
+4. Output ONLY the raw commit message. Do NOT include markdown code blocks (``````), quotes, or conversational text.
+
+Diff stats:
+$stats
+
+Code snippet:
+$codeDiff
+"@
+
+    # Vòng lặp Bước 3 & 4 hỗ trợ Regenerate ([r]) và Edit ([e])
+    $needGenerate = $true
+    $msg = ""
+
+    while ($true) {
+        if ($needGenerate) {
+            Write-Host "[3/4] 🤖 Đang nhờ GitHub Copilot viết commit message..." -ForegroundColor White
+            $rawMsg = (copilot -sp $prompt 2>$null) | Out-String
+
+            $msg = $rawMsg.Trim()
+            $msg = $msg -replace '(?s)^```[a-zA-Z]*\(\r?\n\vert{}\r\)?\n```$', ''
+            $msg = $msg -replace '^["'']|["'']$', ''
+            $msg = ($msg -replace "`r`n", "`n").Trim()
+
+            if ([string]::IsNullOrWhiteSpace($msg)) {
+                Write-Host "      ❌ Không nhận được phản hồi từ Copilot CLI." -ForegroundColor Red
+                return
+            }
+            $needGenerate = $false
+        }
+
+        Write-Host "[4/4] ✨ Đề xuất Commit Message:" -ForegroundColor White
+        Write-Host "┌──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+        $msg -split "`n" | ForEach-Object {
+            Write-Host "│ " -NoNewline -ForegroundColor DarkGray
+            Write-Host $_ -ForegroundColor Green
+        }
+        Write-Host "└──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+        $confirm = Read-Host "`n👉 [Enter] Commit & Push | [c] Chỉ Commit | [r] Tạo lại | [e] Sửa | [n] Hủy"
+
+        if ($confirm -eq "") {
+            Write-Host "`n⏳ Đang thực hiện Commit & Push..." -ForegroundColor Cyan
+            git commit -m "$msg" --quiet
+            $pushOut = git push 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $branchInfo = ($pushOut | Select-String '->').ToString().Trim()
+                Write-Host "✅ Hoàn tất Commit & Push! ($branchInfo)" -ForegroundColor Green
+            } else {
+                Write-Host "❌ Lỗi khi Push:`n$pushOut" -ForegroundColor Red
+            }
+            break
+        }
+        elseif ($confirm -eq "c") {
+            git commit -m "$msg" --quiet
+            Write-Host "`n✅ Hoàn tất Commit (chưa Push)!" -ForegroundColor Green
+            break
+        }
+        elseif ($confirm -eq "r") {
+            Write-Host ""
+            $needGenerate = $true
+        }
+        elseif ($confirm -eq "e") {
+            $tmpFile = [System.IO.Path]::GetTempFileName()
+            Set-Content -Path $tmpFile -Value $msg -Encoding UTF8
+            Start-Process notepad.exe -ArgumentList $tmpFile -Wait
+            $msg = (Get-Content -Path $tmpFile -Raw -Encoding UTF8).Trim()
+            Remove-Item $tmpFile -ErrorAction SilentlyContinue
+            Write-Host ""
+        }
+        else {
+            git reset 2>$null | Out-Null
+            Write-Host "`n🚫 Đã hủy thao tác và unstage các file." -ForegroundColor Yellow
+            break
+        }
+    }
+}

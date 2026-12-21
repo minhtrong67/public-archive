@@ -1,0 +1,217 @@
+function ghl {
+    param(
+        [int]$Limit = 30,
+        [Alias("c", "-c")]
+        [switch]$Card
+    )
+
+    $e = [char]27
+    $reset   = "$e[0m"
+    $bold    = "$e[1m"
+    $dim     = "$e[90m"
+    $cyan    = "$e[96m"
+    $green   = "$e[92m"
+    $yellow  = "$e[93m"
+    $magenta = "$e[95m"
+    $red     = "$e[91m"
+
+    function Wrap-Text([string]$Text, [int]$MaxWidth) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $clean = if ($Text) { ($Text -replace "`r?`n", " ").Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($clean)) {
+            $lines.Add("")
+            return ,$lines
+        }
+        $words = $clean -split '\s+'
+        $curr = ""
+        foreach ($w in $words) {
+            while ($w.Length -gt $MaxWidth) {
+                if ($curr.Length -gt 0) { $lines.Add($curr); $curr = "" }
+                $lines.Add($w.Substring(0, $MaxWidth))
+                $w = $w.Substring($MaxWidth)
+            }
+            if ($curr.Length -eq 0) { $curr = $w }
+            elseif (($curr.Length + 1 + $w.Length) -le $MaxWidth) { $curr += " $w" }
+            else { $lines.Add($curr); $curr = $w }
+        }
+        if ($curr.Length -gt 0) { $lines.Add($curr) }
+        return ,$lines
+    }
+
+    $fields = "name,description,visibility,isFork,primaryLanguage,stargazerCount,forkCount,issues,licenseInfo,diskUsage,updatedAt"
+    $repos = @(gh repo list --limit $Limit --json $fields | ConvertFrom-Json)
+    $width = [Math]::Max(80, $Host.UI.RawUI.WindowSize.Width)
+
+    Write-Host ""
+
+    # =======================================================
+    # CHẾ ĐỘ 1: GRID CARDS (ghl -c / --c) - 2 item / hàng
+    # =======================================================
+    if ($Card) {
+        $cols = if ($width -ge 160) { 3 } elseif ($width -ge 72) { 2 } else { 1 }
+        $gap = 2
+        $cardTotalW = [Math]::Floor(($width - ($gap * ($cols - 1)) - 1) / $cols)
+        $innerW = [Math]::Max(20, $cardTotalW - 4)
+
+        $topB = "$dim╭" + ("─" * ($innerW + 2)) + "╮$reset"
+        $midB = "$dim├" + ("─" * ($innerW + 2)) + "┤$reset"
+        $botB = "$dim╰" + ("─" * ($innerW + 2)) + "╯$reset"
+        $vBar = "$dim│$reset"
+        $spacer = " " * $gap
+
+        for ($i = 0; $i -lt $repos.Count; $i += $cols) {
+            $batch = @()
+            for ($c = 0; $c -lt $cols; $c++) {
+                if (($i + $c) -lt $repos.Count) {
+                    $r = $repos[$i + $c]
+
+                    $tag = ""
+                    $tagLen = 0
+                    if ($r.isFork) { $tag = " $yellow[fork]$reset"; $tagLen = 7 }
+                    
+                    $visRaw = $r.visibility.ToLower()
+                    $visColor = if ($visRaw -eq "private") { $red } else { $green }
+                    $visStyled = "$visColor$visRaw$reset"
+
+                    $maxName = $innerW - $visRaw.Length - $tagLen - 2
+                    $nameRaw = $r.name
+                    if ($nameRaw.Length -gt $maxName) {
+                        $nameRaw = $nameRaw.Substring(0, [Math]::Max(4, $maxName - 1)) + "…"
+                    }
+                    $pad1 = " " * [Math]::Max(1, $innerW - ($nameRaw.Length + $tagLen + $visRaw.Length))
+                    $line1 = "$vBar $bold$cyan$nameRaw$reset$tag$pad1$visStyled $vBar"
+
+                    $langRaw = if ($r.primaryLanguage) { $r.primaryLanguage.name } else { "Plain" }
+                    $licRaw = if ($r.licenseInfo -and $r.licenseInfo.spdxId -and $r.licenseInfo.spdxId -ne "NOASSERTION") { $r.licenseInfo.spdxId } else { "No License" }
+                    $sizeRaw = if ($r.diskUsage -ge 1024) { "{0:N1} MB" -f ($r.diskUsage / 1024) } else { "$($r.diskUsage) KB" }
+
+                    $subPlain = "$langRaw · $licRaw · $sizeRaw"
+                    if ($subPlain.Length -gt $innerW) {
+                        $subPlain = $subPlain.Substring(0, $innerW - 1) + "…"
+                        $line2 = "$vBar $dim$($subPlain.PadRight($innerW))$reset $vBar"
+                    } else {
+                        $pad2 = " " * ($innerW - $subPlain.Length)
+                        $line2 = "$vBar $magenta$langRaw$reset $dim· $licRaw · $sizeRaw$reset$pad2 $vBar"
+                    }
+
+                    $descText = if ([string]::IsNullOrWhiteSpace($r.description)) { "No description provided." } else { $r.description }
+                    $descColor = if ([string]::IsNullOrWhiteSpace($r.description)) { $dim } else { $reset }
+                    $wrapped = Wrap-Text $descText $innerW
+
+                    $issueCount = if ($r.issues) { $r.issues.totalCount } else { 0 }
+                    $statsPlain = "★ $($r.stargazerCount)  ⑂ $($r.forkCount)  ⊙ $issueCount"
+                    $starCol = if ($r.stargazerCount -gt 0) { "$yellow★ $($r.stargazerCount)$reset" } else { "$dim★ 0$reset" }
+                    $statsStyled = "$starCol  $dim⑂ $($r.forkCount)  ⊙ $issueCount$reset"
+
+                    $span = (Get-Date) - ([DateTime]$r.updatedAt).ToLocalTime()
+                    $timeRaw = if ($span.TotalMinutes -lt 60) { "$([int]$span.TotalMinutes)m ago" }
+                               elseif ($span.TotalHours -lt 24) { "$([int]$span.TotalHours)h ago" }
+                               elseif ($span.TotalDays -lt 30) { "$([int]$span.TotalDays)d ago" }
+                               else { ([DateTime]$r.updatedAt).ToLocalTime().ToString("dd/MM/yy") }
+
+                    $padFoot = " " * [Math]::Max(1, $innerW - ($statsPlain.Length + $timeRaw.Length))
+                    $footerLine = "$vBar $statsStyled$padFoot$dim$timeRaw$reset $vBar"
+
+                    $batch += [PSCustomObject]@{
+                        Line1  = $line1
+                        Line2  = $line2
+                        Desc   = $wrapped
+                        Color  = $descColor
+                        Footer = $footerLine
+                    }
+                }
+            }
+
+            $maxDescRows = 2
+            foreach ($b in $batch) {
+                if ($b.Desc.Count -gt $maxDescRows) { $maxDescRows = $b.Desc.Count }
+            }
+
+            Write-Host (($batch | ForEach-Object { $topB }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Line1 }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Line2 }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $midB }) -join $spacer)
+
+            for ($rIdx = 0; $rIdx -lt $maxDescRows; $rIdx++) {
+                $rowParts = foreach ($b in $batch) {
+                    $txt = if ($rIdx -lt $b.Desc.Count) { [string]$b.Desc[$rIdx] } else { "" }
+                    "$vBar $($b.Color)$($txt.PadRight($innerW))$reset $vBar"
+                }
+                Write-Host ($rowParts -join $spacer)
+            }
+
+            Write-Host (($batch | ForEach-Object { $midB }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Footer }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $botB }) -join $spacer)
+        }
+        Write-Host ""
+        return
+    }
+
+    # =======================================================
+    # CHẾ ĐỘ 2: TABLE CÓ GRIDLINES (ghl)
+    # =======================================================
+    $wRepo = 28
+    $wLang = 12
+    $wStar = 5
+    $wUpd  = 8
+    $wDesc = [Math]::Max(20, $width - ($wRepo + $wLang + $wStar + $wUpd + 16))
+
+    $topLine = "$dim┌" + ("─" * ($wRepo + 2)) + "┬" + ("─" * ($wLang + 2)) + "┬" + ("─" * ($wStar + 2)) + "┬" + ("─" * ($wUpd + 2)) + "┬" + ("─" * ($wDesc + 2)) + "┐$reset"
+    $midLine = "$dim├" + ("─" * ($wRepo + 2)) + "┼" + ("─" * ($wLang + 2)) + "┼" + ("─" * ($wStar + 2)) + "┼" + ("─" * ($wUpd + 2)) + "┼" + ("─" * ($wDesc + 2)) + "┤$reset"
+    $botLine = "$dim└" + ("─" * ($wRepo + 2)) + "┴" + ("─" * ($wLang + 2)) + "┴" + ("─" * ($wStar + 2)) + "┴" + ("─" * ($wUpd + 2)) + "┴" + ("─" * ($wDesc + 2)) + "┘$reset"
+    $sep     = "$dim│$reset"
+
+    Write-Host $topLine
+    Write-Host ("{0} {1}{2,-$wRepo}{3} {0} {1}{4,-$wLang}{3} {0} {1}{5,-$wStar}{3} {0} {1}{6,-$wUpd}{3} {0} {1}{7,-$wDesc}{3} {0}" -f $sep, $bold, "REPOSITORY", $reset, "LANG", "STAR", "UPDATED", "DESCRIPTION")
+    Write-Host $midLine
+
+    for ($idx = 0; $idx -lt $repos.Count; $idx++) {
+        $r = $repos[$idx]
+
+        $tag = ""
+        $tagLen = 0
+        if ($r.isFork) { $tag = " $yellow[fork]$reset"; $tagLen = 7 }
+        elseif ($r.visibility -eq "PRIVATE") { $tag = " $red[priv]$reset"; $tagLen = 7 }
+
+        $nameRaw = $r.name
+        if (($nameRaw.Length + $tagLen) -gt $wRepo) {
+            $nameRaw = $nameRaw.Substring(0, $wRepo - 1 - $tagLen) + "…"
+        }
+        $padRepo = " " * ($wRepo - $nameRaw.Length - $tagLen)
+        $repoCol = "$bold$cyan$nameRaw$reset$tag$padRepo"
+
+        $langRaw = if ($r.primaryLanguage) { $r.primaryLanguage.name } else { "-" }
+        if ($langRaw.Length -gt $wLang) { $langRaw = $langRaw.Substring(0, $wLang - 1) + "…" }
+        $langCol = "$magenta$($langRaw.PadRight($wLang))$reset"
+
+        $starCol = if ($r.stargazerCount -gt 0) {
+            "$yellow★ $($r.stargazerCount.ToString().PadRight($wStar - 2))$reset"
+        } else {
+            "$dim· 0$($(" " * ($wStar - 3)))$reset"
+        }
+
+        $span = (Get-Date) - ([DateTime]$r.updatedAt).ToLocalTime()
+        $timeRaw = if ($span.TotalMinutes -lt 60) { "$([int]$span.TotalMinutes)m ago" }
+                   elseif ($span.TotalHours -lt 24) { "$([int]$span.TotalHours)h ago" }
+                   elseif ($span.TotalDays -lt 30) { "$([int]$span.TotalDays)d ago" }
+                   else { ([DateTime]$r.updatedAt).ToLocalTime().ToString("dd/MM/yy") }
+        $timeCol = "$dim$($timeRaw.PadRight($wUpd))$reset"
+
+        $descLines = Wrap-Text $r.description $wDesc
+        $firstDesc = ([string]$descLines[0]).PadRight($wDesc)
+        Write-Host "$sep $repoCol $sep $langCol $sep $starCol $sep $timeCol $sep $firstDesc $sep"
+
+        for ($l = 1; $l -lt $descLines.Count; $l++) {
+            $nextDesc = ([string]$descLines[$l]).PadRight($wDesc)
+            Write-Host "$sep $(" " * $wRepo) $sep $(" " * $wLang) $sep $(" " * $wStar) $sep $(" " * $wUpd) $sep $nextDesc $sep"
+        }
+
+        if ($idx -lt ($repos.Count - 1)) {
+            Write-Host $midLine
+        }
+    }
+
+    Write-Host $botLine
+    Write-Host ""
+}

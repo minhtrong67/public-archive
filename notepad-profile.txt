@@ -1,0 +1,449 @@
+function ghlog {
+    param(
+        [Parameter(Position = 0)]
+        [string]$Repo,
+        [int]$Count = 10,
+        [string]$Branch = ""
+    )
+
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+    if (-not $Repo) {
+        if (Test-Path .git) {
+            $Repo = "{owner}/{repo}"
+        } else {
+            Write-Host "Đang lấy danh sách repo gần đây của bạn..." -ForegroundColor Cyan
+            $repos = gh repo list --limit 10 --json nameWithOwner -q '.[].nameWithOwner'
+            for ($i = 0; $i -lt $repos.Count; $i++) {
+                Write-Host "[$($i+1)] $($repos[$i])" -ForegroundColor Yellow
+            }
+            $choice = Read-Host "Chọn số thứ tự repo (1-$($repos.Count))"
+            if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $repos.Count) {
+                $Repo = $repos[[int]$choice - 1]
+            } else {
+                return
+            }
+        }
+    }
+    elseif ($Repo -notmatch "/") {
+        $owner = gh api user -q .login
+        $Repo = "$owner/$Repo"
+    }
+
+    Write-Host "`n--- $Count commit gần nhất của $Repo ---" -ForegroundColor Green
+    $endpoint = "repos/$Repo/commits?per_page=$Count"
+    if ($Branch) { $endpoint += "&sha=$Branch" }
+
+    gh api $endpoint --jq '.[] | "\(.sha[0:7]) | \(.commit.author.date[0:10]) | \(.commit.message | split("\n")[0])"'
+}
+
+
+function prompt {
+    $host.UI.RawUI.WindowTitle = "PowerShell"
+    "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) "
+}
+
+function gcp {
+    param(
+        [switch]$zip
+    )
+
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    $OutputEncoding = [System.Text.Encoding]::UTF8
+
+    Write-Host "`n🚀 BẮT ĐẦU QUY TRÌNH COMMIT VỚI GITHUB COPILOT" -ForegroundColor Cyan
+    Write-Host "────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+    # Bước 1: Kiểm tra thay đổi, loại trừ *.exe, *.msix và xử lý cờ --zip
+    Write-Host "[1/4] 📦 Kiểm tra & gom các file thay đổi..." -ForegroundColor White
+
+    $allChanged = @(git status --porcelain 2>$null | ForEach-Object {
+        $line = $_.Substring(3).Trim('"')
+        if ($line -match ' -> ') { ($line -split ' -> ')[1] } else { $line }
+    })
+
+    $ignoredBinaries = @($allChanged | Where-Object { $_ -match '\.(exe|msix)$' })
+    $zipFiles = @($allChanged | Where-Object { $_ -match '\.zip$' })
+
+    if ($ignoredBinaries.Count -gt 0) {
+        Write-Host "      ⏭️ Bỏ qua $($ignoredBinaries.Count) file cài đặt (.exe/.msix)." -ForegroundColor DarkGray
+    }
+
+    if ($zipFiles.Count -gt 0 -and -not $zip) {
+        Write-Host "      ⚠️ Phát hiện $($zipFiles.Count) file .zip (đang bỏ qua). Dùng 'gcp --zip' nếu muốn đẩy kèm." -ForegroundColor Yellow
+    }
+
+    # Reset staging cũ để lọc chính xác theo quy tắc hiện tại
+    git reset 2>$null | Out-Null
+
+    # Stage toàn bộ file trừ *.exe, *.msix (và trừ *.zip nếu không bật cờ --zip)
+    $addArgs = @("add", "--all", "--", ".", ":!*.exe", ":!*.msix")
+    if (-not $zip) {
+        $addArgs += ":!*.zip"
+    }
+    & git @addArgs 2>$null
+
+    # Lấy danh sách file kèm trạng thái (A: Thêm mới, M: Sửa, D: Xóa)
+    $stagedEntries = @(git diff --cached --name-status 2>$null)
+    if ($stagedEntries.Count -eq 0) {
+        Write-Host "      ⚠️ Không có file hợp lệ nào để commit." -ForegroundColor Yellow
+        return
+    }
+
+    Write-Host "      ✔ Đã stage $($stagedEntries.Count) file:" -ForegroundColor DarkGray
+    $maxShow = 8
+    $stagedEntries | Select-Object -First $maxShow | ForEach-Object {
+        $parts = $_ -split "`t", 2
+        $status = $parts[0].Substring(0, 1)
+        $filePath = $parts[1]
+
+        switch ($status) {
+            "A" { $icon = "+"; $color = "Green" }
+            "D" { $icon = "-"; $color = "Red" }
+            "R" { $icon = "»"; $color = "Cyan" }
+            default { $icon = "~"; $color = "Yellow" }
+        }
+        Write-Host "        $icon " -NoNewline -ForegroundColor $color
+        Write-Host $filePath -ForegroundColor Gray
+    }
+
+    if ($stagedEntries.Count -gt $maxShow) {
+        Write-Host "        ... và $($stagedEntries.Count - $maxShow) file khác" -ForegroundColor DarkGray
+    }
+
+    # Bước 2: Thu thập thống kê & diff (luôn loại nội dung nhị phân của .zip khỏi codeDiff)
+    $shortStat = git diff --cached --shortstat 2>$null
+    Write-Host "[2/4] 🔍 Phân tích thay đổi" -NoNewline -ForegroundColor White
+    if ($shortStat) { Write-Host " ($($shortStat.Trim()))" -NoNewline -ForegroundColor DarkGray }
+    Write-Host "..." -ForegroundColor White
+
+    $stats = (git diff --cached --stat 2>$null | Where-Object {
+        $_ -notmatch '\.(lock|png|jpg|jpeg|svg|ico|webp|ttf|woff2?)\s' -and $_ -notmatch '(package-lock\.json|pnpm-lock\.yaml|Cargo\.lock)'
+    } | Select-Object -First 30) -join "`n"
+
+    $codeDiff = (git diff --cached --unified=1 -- . ':!*.lock' ':!*.zip' ':!*.png' ':!*.jpg' ':!*.jpeg' ':!*.svg' ':!*.ico' ':!*.webp' ':!*.ttf' ':!*.woff*' ':!package-lock.json' ':!pnpm-lock.yaml' ':!Cargo.lock' 2>$null | Select-Object -First 120) -join "`n"
+
+    $prompt = @"
+Generate a clean, standard Git commit message based on the changes below.
+
+Strict Rules:
+1. Line 1 (Subject): <gitmoji> <type>(<optional-scope>): <imperative summary> (under 60 chars, lowercase, no period).
+   Allowed types & gitmojis:
+   - ✨ feat: new feature
+   - 🐛 fix: bug fix
+   - ♻️ refactor: code restructuring
+   - 💄 style: UI, CSS, formatting
+   - 📝 docs: documentation
+   - 📦 chore: archive, zip, assets, build
+   - 🔧 chore: config, dependencies
+2. Line 2: Must be completely blank.
+3. Line 3+ (Body): 2 to 4 concise bullet points starting with "- " summarizing the key changes.
+4. Output ONLY the raw commit message. Do NOT include markdown code blocks (``````), quotes, or conversational text.
+
+Diff stats:
+$stats
+
+Code snippet:
+$codeDiff
+"@
+
+    # Vòng lặp Bước 3 & 4 hỗ trợ Regenerate ([r]) và Edit ([e])
+    $needGenerate = $true
+    $msg = ""
+
+    while ($true) {
+        if ($needGenerate) {
+            Write-Host "[3/4] 🤖 Đang nhờ GitHub Copilot viết commit message..." -ForegroundColor White
+
+            $promptFile = [System.IO.Path]::GetTempFileName()
+            Set-Content -Path $promptFile -Value $prompt -Encoding UTF8
+
+            try {
+                # Truyền nội dung qua Standard Input (pipeline) thay vì đối số dòng lệnh để tránh lỗi tràn tham số
+                $rawMsg = (Get-Content -Path $promptFile -Raw -Encoding UTF8 | copilot -s 2>$null) | Out-String
+            } finally {
+                Remove-Item $promptFile -ErrorAction SilentlyContinue
+            }
+
+            if ([string]::IsNullOrWhiteSpace($rawMsg)) {
+                Write-Host "      ❌ Không nhận được phản hồi từ Copilot CLI." -ForegroundColor Red
+                return
+            }
+
+            $msg = $rawMsg.Trim()
+            $msg = $msg -replace '(?s)^```[a-zA-Z]*\(\r?\n\vert{}\r\)?\n```$', ''
+            $msg = $msg -replace '^["'']|["'']$', ''
+            $msg = ($msg -replace "`r`n", "`n").Trim()
+
+            if ([string]::IsNullOrWhiteSpace($msg)) {
+                Write-Host "      ❌ Không nhận được phản hồi từ Copilot CLI." -ForegroundColor Red
+                return
+            }
+            $needGenerate = $false
+        }
+
+        Write-Host "[4/4] ✨ Đề xuất Commit Message:" -ForegroundColor White
+        Write-Host "┌──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+        $msg -split "`n" | ForEach-Object {
+            Write-Host "│ " -NoNewline -ForegroundColor DarkGray
+            Write-Host $_ -ForegroundColor Green
+        }
+        Write-Host "└──────────────────────────────────────────────────────────" -ForegroundColor DarkGray
+
+        $confirm = Read-Host "`n👉 [Enter] Commit & Push | [c] Chỉ Commit | [r] Tạo lại | [e] Sửa | [n] Hủy"
+
+        if ($confirm -eq "") {
+            Write-Host "`n⏳ Đang thực hiện Commit & Push..." -ForegroundColor Cyan
+            git commit -m "$msg" --quiet
+            $pushOut = git push 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $branchInfo = ($pushOut | Select-String '->').ToString().Trim()
+                Write-Host "✅ Hoàn tất Commit & Push! ($branchInfo)" -ForegroundColor Green
+            } else {
+                Write-Host "❌ Lỗi khi Push:`n$pushOut" -ForegroundColor Red
+            }
+            break
+        }
+        elseif ($confirm -eq "c") {
+            git commit -m "$msg" --quiet
+            Write-Host "`n✅ Hoàn tất Commit (chưa Push)!" -ForegroundColor Green
+            break
+        }
+        elseif ($confirm -eq "r") {
+            Write-Host ""
+            $needGenerate = $true
+        }
+        elseif ($confirm -eq "e") {
+            $tmpFile = [System.IO.Path]::GetTempFileName()
+            Set-Content -Path $tmpFile -Value $msg -Encoding UTF8
+            Start-Process notepad.exe -ArgumentList $tmpFile -Wait
+            $msg = (Get-Content -Path $tmpFile -Raw -Encoding UTF8).Trim()
+            Remove-Item $tmpFile -ErrorAction SilentlyContinue
+            Write-Host ""
+        }
+        else {
+            git reset 2>$null | Out-Null
+            Write-Host "`n🚫 Đã hủy thao tác và unstage các file." -ForegroundColor Yellow
+            break
+        }
+    }
+}
+
+function ghl {
+    param(
+        [int]$Limit = 30,
+        [Alias("c", "-c")]
+        [switch]$Card
+    )
+
+    $e = [char]27
+    $reset   = "$e[0m"
+    $bold    = "$e[1m"
+    $dim     = "$e[90m"
+    $cyan    = "$e[96m"
+    $green   = "$e[92m"
+    $yellow  = "$e[93m"
+    $magenta = "$e[95m"
+    $red     = "$e[91m"
+
+    function Wrap-Text([string]$Text, [int]$MaxWidth) {
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $clean = if ($Text) { ($Text -replace "`r?`n", " ").Trim() } else { "" }
+        if ([string]::IsNullOrEmpty($clean)) {
+            $lines.Add("")
+            return ,$lines
+        }
+        $words = $clean -split '\s+'
+        $curr = ""
+        foreach ($w in $words) {
+            while ($w.Length -gt $MaxWidth) {
+                if ($curr.Length -gt 0) { $lines.Add($curr); $curr = "" }
+                $lines.Add($w.Substring(0, $MaxWidth))
+                $w = $w.Substring($MaxWidth)
+            }
+            if ($curr.Length -eq 0) { $curr = $w }
+            elseif (($curr.Length + 1 + $w.Length) -le $MaxWidth) { $curr += " $w" }
+            else { $lines.Add($curr); $curr = $w }
+        }
+        if ($curr.Length -gt 0) { $lines.Add($curr) }
+        return ,$lines
+    }
+
+    $fields = "name,description,visibility,isFork,primaryLanguage,stargazerCount,forkCount,issues,licenseInfo,diskUsage,updatedAt"
+    $repos = @(gh repo list --limit $Limit --json $fields | ConvertFrom-Json)
+    $width = [Math]::Max(80, $Host.UI.RawUI.WindowSize.Width)
+
+    Write-Host ""
+
+    # =======================================================
+    # CHẾ ĐỘ 1: GRID CARDS (ghl -c / --c) - 2 item / hàng
+    # =======================================================
+    if ($Card) {
+        $cols = if ($width -ge 160) { 3 } elseif ($width -ge 72) { 2 } else { 1 }
+        $gap = 2
+        $cardTotalW = [Math]::Floor(($width - ($gap * ($cols - 1)) - 1) / $cols)
+        $innerW = [Math]::Max(20, $cardTotalW - 4)
+
+        $topB = "$dim╭" + ("─" * ($innerW + 2)) + "╮$reset"
+        $midB = "$dim├" + ("─" * ($innerW + 2)) + "┤$reset"
+        $botB = "$dim╰" + ("─" * ($innerW + 2)) + "╯$reset"
+        $vBar = "$dim│$reset"
+        $spacer = " " * $gap
+
+        for ($i = 0; $i -lt $repos.Count; $i += $cols) {
+            $batch = @()
+            for ($c = 0; $c -lt $cols; $c++) {
+                if (($i + $c) -lt $repos.Count) {
+                    $r = $repos[$i + $c]
+
+                    $tag = ""
+                    $tagLen = 0
+                    if ($r.isFork) { $tag = " $yellow[fork]$reset"; $tagLen = 7 }
+                    
+                    $visRaw = $r.visibility.ToLower()
+                    $visColor = if ($visRaw -eq "private") { $red } else { $green }
+                    $visStyled = "$visColor$visRaw$reset"
+
+                    $maxName = $innerW - $visRaw.Length - $tagLen - 2
+                    $nameRaw = $r.name
+                    if ($nameRaw.Length -gt $maxName) {
+                        $nameRaw = $nameRaw.Substring(0, [Math]::Max(4, $maxName - 1)) + "…"
+                    }
+                    $pad1 = " " * [Math]::Max(1, $innerW - ($nameRaw.Length + $tagLen + $visRaw.Length))
+                    $line1 = "$vBar $bold$cyan$nameRaw$reset$tag$pad1$visStyled $vBar"
+
+                    $langRaw = if ($r.primaryLanguage) { $r.primaryLanguage.name } else { "Plain" }
+                    $licRaw = if ($r.licenseInfo -and $r.licenseInfo.spdxId -and $r.licenseInfo.spdxId -ne "NOASSERTION") { $r.licenseInfo.spdxId } else { "No License" }
+                    $sizeRaw = if ($r.diskUsage -ge 1024) { "{0:N1} MB" -f ($r.diskUsage / 1024) } else { "$($r.diskUsage) KB" }
+
+                    $subPlain = "$langRaw · $licRaw · $sizeRaw"
+                    if ($subPlain.Length -gt $innerW) {
+                        $subPlain = $subPlain.Substring(0, $innerW - 1) + "…"
+                        $line2 = "$vBar $dim$($subPlain.PadRight($innerW))$reset $vBar"
+                    } else {
+                        $pad2 = " " * ($innerW - $subPlain.Length)
+                        $line2 = "$vBar $magenta$langRaw$reset $dim· $licRaw · $sizeRaw$reset$pad2 $vBar"
+                    }
+
+                    $descText = if ([string]::IsNullOrWhiteSpace($r.description)) { "No description provided." } else { $r.description }
+                    $descColor = if ([string]::IsNullOrWhiteSpace($r.description)) { $dim } else { $reset }
+                    $wrapped = Wrap-Text $descText $innerW
+
+                    $issueCount = if ($r.issues) { $r.issues.totalCount } else { 0 }
+                    $statsPlain = "★ $($r.stargazerCount)  ⑂ $($r.forkCount)  ⊙ $issueCount"
+                    $starCol = if ($r.stargazerCount -gt 0) { "$yellow★ $($r.stargazerCount)$reset" } else { "$dim★ 0$reset" }
+                    $statsStyled = "$starCol  $dim⑂ $($r.forkCount)  ⊙ $issueCount$reset"
+
+                    $span = (Get-Date) - ([DateTime]$r.updatedAt).ToLocalTime()
+                    $timeRaw = if ($span.TotalMinutes -lt 60) { "$([int]$span.TotalMinutes)m ago" }
+                               elseif ($span.TotalHours -lt 24) { "$([int]$span.TotalHours)h ago" }
+                               elseif ($span.TotalDays -lt 30) { "$([int]$span.TotalDays)d ago" }
+                               else { ([DateTime]$r.updatedAt).ToLocalTime().ToString("dd/MM/yy") }
+
+                    $padFoot = " " * [Math]::Max(1, $innerW - ($statsPlain.Length + $timeRaw.Length))
+                    $footerLine = "$vBar $statsStyled$padFoot$dim$timeRaw$reset $vBar"
+
+                    $batch += [PSCustomObject]@{
+                        Line1  = $line1
+                        Line2  = $line2
+                        Desc   = $wrapped
+                        Color  = $descColor
+                        Footer = $footerLine
+                    }
+                }
+            }
+
+            $maxDescRows = 2
+            foreach ($b in $batch) {
+                if ($b.Desc.Count -gt $maxDescRows) { $maxDescRows = $b.Desc.Count }
+            }
+
+            Write-Host (($batch | ForEach-Object { $topB }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Line1 }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Line2 }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $midB }) -join $spacer)
+
+            for ($rIdx = 0; $rIdx -lt $maxDescRows; $rIdx++) {
+                $rowParts = foreach ($b in $batch) {
+                    $txt = if ($rIdx -lt $b.Desc.Count) { [string]$b.Desc[$rIdx] } else { "" }
+                    "$vBar $($b.Color)$($txt.PadRight($innerW))$reset $vBar"
+                }
+                Write-Host ($rowParts -join $spacer)
+            }
+
+            Write-Host (($batch | ForEach-Object { $midB }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $_.Footer }) -join $spacer)
+            Write-Host (($batch | ForEach-Object { $botB }) -join $spacer)
+        }
+        Write-Host ""
+        return
+    }
+
+    # =======================================================
+    # CHẾ ĐỘ 2: TABLE CÓ GRIDLINES (ghl)
+    # =======================================================
+    $wRepo = 28
+    $wLang = 12
+    $wStar = 5
+    $wUpd  = 8
+    $wDesc = [Math]::Max(20, $width - ($wRepo + $wLang + $wStar + $wUpd + 16))
+
+    $topLine = "$dim┌" + ("─" * ($wRepo + 2)) + "┬" + ("─" * ($wLang + 2)) + "┬" + ("─" * ($wStar + 2)) + "┬" + ("─" * ($wUpd + 2)) + "┬" + ("─" * ($wDesc + 2)) + "┐$reset"
+    $midLine = "$dim├" + ("─" * ($wRepo + 2)) + "┼" + ("─" * ($wLang + 2)) + "┼" + ("─" * ($wStar + 2)) + "┼" + ("─" * ($wUpd + 2)) + "┼" + ("─" * ($wDesc + 2)) + "┤$reset"
+    $botLine = "$dim└" + ("─" * ($wRepo + 2)) + "┴" + ("─" * ($wLang + 2)) + "┴" + ("─" * ($wStar + 2)) + "┴" + ("─" * ($wUpd + 2)) + "┴" + ("─" * ($wDesc + 2)) + "┘$reset"
+    $sep     = "$dim│$reset"
+
+    Write-Host $topLine
+    Write-Host ("{0} {1}{2,-$wRepo}{3} {0} {1}{4,-$wLang}{3} {0} {1}{5,-$wStar}{3} {0} {1}{6,-$wUpd}{3} {0} {1}{7,-$wDesc}{3} {0}" -f $sep, $bold, "REPOSITORY", $reset, "LANG", "STAR", "UPDATED", "DESCRIPTION")
+    Write-Host $midLine
+
+    for ($idx = 0; $idx -lt $repos.Count; $idx++) {
+        $r = $repos[$idx]
+
+        $tag = ""
+        $tagLen = 0
+        if ($r.isFork) { $tag = " $yellow[fork]$reset"; $tagLen = 7 }
+        elseif ($r.visibility -eq "PRIVATE") { $tag = " $red[priv]$reset"; $tagLen = 7 }
+
+        $nameRaw = $r.name
+        if (($nameRaw.Length + $tagLen) -gt $wRepo) {
+            $nameRaw = $nameRaw.Substring(0, $wRepo - 1 - $tagLen) + "…"
+        }
+        $padRepo = " " * ($wRepo - $nameRaw.Length - $tagLen)
+        $repoCol = "$bold$cyan$nameRaw$reset$tag$padRepo"
+
+        $langRaw = if ($r.primaryLanguage) { $r.primaryLanguage.name } else { "-" }
+        if ($langRaw.Length -gt $wLang) { $langRaw = $langRaw.Substring(0, $wLang - 1) + "…" }
+        $langCol = "$magenta$($langRaw.PadRight($wLang))$reset"
+
+        $starCol = if ($r.stargazerCount -gt 0) {
+            "$yellow★ $($r.stargazerCount.ToString().PadRight($wStar - 2))$reset"
+        } else {
+            "$dim· 0$($(" " * ($wStar - 3)))$reset"
+        }
+
+        $span = (Get-Date) - ([DateTime]$r.updatedAt).ToLocalTime()
+        $timeRaw = if ($span.TotalMinutes -lt 60) { "$([int]$span.TotalMinutes)m ago" }
+                   elseif ($span.TotalHours -lt 24) { "$([int]$span.TotalHours)h ago" }
+                   elseif ($span.TotalDays -lt 30) { "$([int]$span.TotalDays)d ago" }
+                   else { ([DateTime]$r.updatedAt).ToLocalTime().ToString("dd/MM/yy") }
+        $timeCol = "$dim$($timeRaw.PadRight($wUpd))$reset"
+
+        $descLines = Wrap-Text $r.description $wDesc
+        $firstDesc = ([string]$descLines[0]).PadRight($wDesc)
+        Write-Host "$sep $repoCol $sep $langCol $sep $starCol $sep $timeCol $sep $firstDesc $sep"
+
+        for ($l = 1; $l -lt $descLines.Count; $l++) {
+            $nextDesc = ([string]$descLines[$l]).PadRight($wDesc)
+            Write-Host "$sep $(" " * $wRepo) $sep $(" " * $wLang) $sep $(" " * $wStar) $sep $(" " * $wUpd) $sep $nextDesc $sep"
+        }
+
+        if ($idx -lt ($repos.Count - 1)) {
+            Write-Host $midLine
+        }
+    }
+
+    Write-Host $botLine
+    Write-Host ""
+}
+
