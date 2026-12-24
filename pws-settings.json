@@ -65,7 +65,7 @@
                 "size": 12
             },
             "intenseTextStyle": "bright",
-            "opacity": 80,
+            "opacity": 90,
             "padding": "14, 14, 14, 14",
             "scrollbarState": "hidden",
             "useAcrylic": true

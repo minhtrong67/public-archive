@@ -1,3 +1,51 @@
+﻿function release-apk {
+    param([string]$Repo = "")
+    
+    $sourceDir = "D:\my-project\mobile"
+    
+    if (-not (Test-Path $sourceDir)) {
+        Write-Host "❌ Không tìm thấy thư mục $sourceDir!" -ForegroundColor Red
+        return
+    }
+
+    # Chỉ quét trong D:\my-project\mobile, đúng đường dẫn release và loại trừ file unsigned
+    $apks = Get-ChildItem -Path $sourceDir -Recurse -Filter "*-release.apk" | Where-Object { 
+        $_.FullName -like "*\build\outputs\apk\release\*" -and $_.Name -notlike "*-unsigned.apk"
+    }
+    
+    if (-not $apks) {
+        Write-Host "❌ Không tìm thấy file *-release.apk hợp lệ nào trong $sourceDir!" -ForegroundColor Red
+        return
+    }
+
+    Write-Host "📦 Danh sách APK Release hợp lệ sẽ upload:" -ForegroundColor Cyan
+    $apks | ForEach-Object { 
+        $size = [math]::Round($_.Length / 1MB, 2)
+        Write-Host "  • $($_.Name) ($size MB)" 
+    }
+
+    $repoArgs = if ($Repo) { @("-R", $Repo) } else { @() }
+    
+    # Chuyển ngữ cảnh gh về đúng thư mục source để tự nhận diện git remote
+    Push-Location $sourceDir
+    try {
+        $tag = gh release view @repoArgs --json tagName -q .tagName
+        if (-not $tag) {
+            Write-Host "❌ Không tìm thấy bản Release nào trên GitHub!" -ForegroundColor Red
+            return
+        }
+
+        $confirm = Read-Host "`n🚀 Đẩy ghi đè $($apks.Count) file lên tag '$tag'? (y/n)"
+        if ($confirm -eq 'y') {
+            gh release upload $tag $apks.FullName @repoArgs --clobber
+            Write-Host "✅ Hoàn tất!" -ForegroundColor Green
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+
 function ghlog {
     param(
         [Parameter(Position = 0)]
@@ -8,16 +56,33 @@ function ghlog {
 
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+    $e = [char]27
+    $reset   = "$e[0m"
+    $bold    = "$e[1m"
+    $dim     = "$e[90m"
+    $cyan    = "$e[96m"
+    $yellow  = "$e[93m"
+    $magenta = "$e[95m"
+
     if (-not $Repo) {
         if (Test-Path .git) {
             $Repo = "{owner}/{repo}"
         } else {
-            Write-Host "Đang lấy danh sách repo gần đây của bạn..." -ForegroundColor Cyan
-            $repos = gh repo list --limit 10 --json nameWithOwner -q '.[].nameWithOwner'
+            Write-Host "`n  Đang lấy danh sách repo gần đây..." -ForegroundColor DarkGray
+            $repos = @(gh repo list --limit 10 --json nameWithOwner -q '.[].nameWithOwner')
+            if ($repos.Count -eq 0) { return }
+
+            $wPick = [Math]::Max(2, $repos.Count.ToString().Length)
+            Write-Host ""
+            Write-Host ("  {0}{1,$wPick}  {2}{3}" -f $bold, "#", "REPOSITORY", $reset)
+            Write-Host ("  $dim" + ("─" * 44) + "$reset")
+
             for ($i = 0; $i -lt $repos.Count; $i++) {
-                Write-Host "[$($i+1)] $($repos[$i])" -ForegroundColor Yellow
+                $numCol = "$dim$($($i + 1).ToString().PadLeft($wPick))$reset"
+                Write-Host "  $numCol  $bold$cyan$($repos[$i])$reset"
             }
-            $choice = Read-Host "Chọn số thứ tự repo (1-$($repos.Count))"
+
+            $choice = Read-Host "`n  👉 Chọn số thứ tự repo (1-$($repos.Count))"
             if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $repos.Count) {
                 $Repo = $repos[[int]$choice - 1]
             } else {
@@ -30,11 +95,49 @@ function ghlog {
         $Repo = "$owner/$Repo"
     }
 
-    Write-Host "`n--- $Count commit gần nhất của $Repo ---" -ForegroundColor Green
     $endpoint = "repos/$Repo/commits?per_page=$Count"
     if ($Branch) { $endpoint += "&sha=$Branch" }
 
-    gh api $endpoint --jq '.[] | "\(.sha[0:7]) | \(.commit.author.date[0:10]) | \(.commit.message | split("\n")[0])"'
+    $commits = @(gh api $endpoint | ConvertFrom-Json)
+    if ($commits.Count -eq 0) {
+        Write-Host "`n  ⚠️ Không tìm thấy commit nào.`n" -ForegroundColor Yellow
+        return
+    }
+
+    $displayRepo = if ($Repo -eq "{owner}/{repo}") {
+        (gh repo view --json nameWithOwner -q .nameWithOwner 2>$null)
+    } else { $Repo }
+    if (-not $displayRepo) { $displayRepo = $Repo }
+
+    $width = [Math]::Max(80, $Host.UI.RawUI.WindowSize.Width)
+    $wIdx  = [Math]::Max(2, $commits.Count.ToString().Length)
+    $wHash = 7
+    $wDate = 10
+    $wMsg  = [Math]::Max(20, $width - ($wIdx + $wHash + $wDate + 10))
+
+    Write-Host ""
+    Write-Host "  $bold$cyan$displayRepo$reset $dim· $Count commit gần nhất$reset"
+    Write-Host ""
+    Write-Host ("  {0}{1,$wIdx}  {2,-$wHash}  {3,-$wDate}  {4}{5}" -f $bold, "#", "HASH", "DATE", "MESSAGE", $reset)
+    Write-Host ("  $dim" + ("─" * ($width - 4)) + "$reset")
+
+    for ($i = 0; $i -lt $commits.Count; $i++) {
+        $c = $commits[$i]
+        $idxCol  = "$dim$($($i + 1).ToString().PadLeft($wIdx))$reset"
+        $hashRaw = $c.sha.Substring(0, [Math]::Min(7, $c.sha.Length))
+        $hashCol = "$yellow$($hashRaw.PadRight($wHash))$reset"
+
+        $dateRaw = ([DateTime]$c.commit.author.date).ToLocalTime().ToString("yyyy-MM-dd")
+        $dateCol = "$dim$($dateRaw.PadRight($wDate))$reset"
+
+        $msgRaw = ($c.commit.message -split "`r?`n")[0].Trim()
+        if ($msgRaw.Length -gt $wMsg) {
+            $msgRaw = $msgRaw.Substring(0, $wMsg - 1) + "…"
+        }
+
+        Write-Host "  $idxCol  $hashCol  $dateCol  $msgRaw"
+    }
+    Write-Host ""
 }
 
 function prompt {
@@ -292,3 +395,102 @@ function ghl {
     }
     Write-Host ""
 }
+
+function ghurl {
+    param(
+        [int]$Index,
+        [int]$Limit = 30
+    )
+
+    $repos = gh repo list --limit $Limit --json name,url,isFork | ConvertFrom-Json
+    if (-not $repos) { return }
+
+    if ($Index -gt 0 -and $Index -le $repos.Count) {
+        $target = $repos[$Index - 1]
+        $target.url | Set-Clipboard
+        Write-Host ""
+        Write-Host "  ✔ Đã copy: " -NoNewline -ForegroundColor Green
+        Write-Host $target.url -ForegroundColor Cyan
+        Write-Host ""
+        return
+    }
+
+    Write-Host ""
+    $header = "  {0,-4} {1,-32} {2}" -f "#", "REPOSITORY", "URL"
+    $line   = "  " + ("─" * 84)
+    Write-Host $header -ForegroundColor White
+    Write-Host $line -ForegroundColor DarkGray
+
+    $i = 1
+    foreach ($r in $repos) {
+        $numStr = "{0,-4}" -f $i
+        
+        $nameText = $r.name
+        $forkTag = if ($r.isFork) { " [fork]" } else { "" }
+        $fullLen = $nameText.Length + $forkTag.Length
+        
+        if ($fullLen -gt 31) {
+            $nameText = $nameText.Substring(0, 31 - $forkTag.Length - 3) + "..."
+        }
+        $padLen = 32 - ($nameText.Length + $forkTag.Length)
+        $padding = " " * [Math]::Max(1, $padLen)
+
+        Write-Host "  $numStr " -NoNewline -ForegroundColor DarkGray
+        Write-Host $nameText -NoNewline -ForegroundColor Cyan
+        if ($r.isFork) {
+            Write-Host $forkTag -NoNewline -ForegroundColor Yellow
+        }
+        Write-Host $padding -NoNewline
+        Write-Host $r.url -ForegroundColor Gray
+
+        $i++
+    }
+    Write-Host ""
+}
+
+function release-desktop-app {
+    $repo = "minhtrong67/my-desktop-apps"
+    $nsisDir = "D:\my-project\desktop\target\release\bundle\nsis"
+
+    if (-not (Test-Path $nsisDir)) {
+        Write-Host "❌ Không tìm thấy thư mục: $nsisDir" -ForegroundColor Red
+        return
+    }
+
+    $setupFiles = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe"
+
+    if (-not $setupFiles) {
+        Write-Host "❌ Không có file *-setup.exe nào trong thư mục nsis!" -ForegroundColor Red
+        return
+    }
+
+    # 1. Tự động chuẩn hóa tên file (ten-app-setup.exe) ngay trong thư mục nsis
+    $uploadPaths = @()
+    foreach ($file in $setupFiles) {
+        $cleanName = (($file.BaseName -split '_')[0].Trim().ToLower() -replace '\s+', '-') + "-setup.exe"
+        $targetPath = Join-Path $nsisDir $cleanName
+
+        if ($file.Name -ne $cleanName) {
+            Rename-Item -Path $file.FullName -NewName $cleanName -Force
+            Write-Host "✔ Đổi tên: $($file.Name) -> $cleanName" -ForegroundColor Yellow
+        }
+        $uploadPaths += $targetPath
+    }
+
+    # 2. Lấy Tag của bản Release mới nhất và upload ghi đè (--clobber)
+    Write-Host "🔍 Đang kiểm tra Release trên $repo..." -ForegroundColor Cyan
+    $tag = gh release view -R $repo --json tagName -q ".tagName"
+
+    if (-not $tag) {
+        Write-Host "❌ Không tìm thấy bản Release nào trên $repo!" -ForegroundColor Red
+        return
+    }
+
+    Write-Host "⬆ Đang đẩy $($uploadPaths.Count) file từ thư mục nsis lên tag [$tag]..." -ForegroundColor Green
+    gh release upload $tag $uploadPaths --clobber -R $repo
+
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "✅ Hoàn tất cập nhật lên GitHub Releases!" -ForegroundColor Cyan
+    }
+}
+

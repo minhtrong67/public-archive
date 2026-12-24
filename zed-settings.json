@@ -1,0 +1,102 @@
+{
+  // --- GIAO DIỆN & FONT ---
+  "theme": {
+    "mode": "system",
+    "light": "GitHub Light",
+    "dark": "GitHub Dark Dimmed",
+  },
+  "icon_theme": {
+    "mode": "system",
+    "light": "Material Icon Theme",
+    "dark": "Material Icon Theme",
+  },
+  "ui_font_family": "Inter",
+  "ui_font_size": 15.0,
+  "buffer_font_family": "JetBrains Mono",
+  "buffer_font_size": 13.0,
+  "buffer_font_fallbacks": ["Consolas", "Courier New", "monospace"],
+
+  // --- HIỆU NĂNG & TẮT AI (TIẾT KIỆM RAM) ---
+  "disable_ai": true,
+  "edit_predictions": {
+    "provider": "none",
+  },
+  "file_scan_depth": 5,
+  "file_scan_exclusions": [
+    "**/node_modules",
+    "**/bin",
+    "**/obj",
+    "**/target",
+    "**/.git",
+    "...",
+  ],
+
+  // --- SOẠN THẢO (EDITOR) ---
+  "base_keymap": "VSCode",
+  "autosave": "on_focus_change",
+  "format_on_save": "on",
+  "soft_wrap": "editor_width",
+  "show_whitespaces": "none",
+  "minimap": {
+    "show": "always",
+  },
+  "file_types": {
+    "JSONC": ["**/appsettings*.json"],
+  },
+
+  // --- THANH CÔNG CỤ & TAB ---
+  "title_bar": {
+    "show_menus": true,
+    "open_menus_on_hover": true,
+    "show_branch_status_icon": true,
+  },
+  "toolbar": {
+    "breadcrumbs": false,
+  },
+  "tabs": {
+    "show_close_button": "always",
+    "file_icons": true,
+    "git_status": true,
+  },
+  "preview_tabs": {
+    "enabled": false,
+    "enable_preview_from_file_finder": true,
+  },
+  "status_bar": {
+    "show_active_file": true,
+    "line_endings_button": true,
+  },
+
+  // --- CÁC PANEL & GIT ---
+  "project_panel": {
+    "default_width": 320.0,
+    "indent_size": 10,
+    "folder_indicator": "both",
+    "scrollbar": {
+      "show": "always",
+    },
+  },
+  "git_panel": {
+    "file_icons": true,
+  },
+  "git": {
+    "inline_blame": {
+      "show_commit_summary": true,
+    },
+  },
+  "diagnostics": {
+    "button": false,
+  },
+  "collaboration_panel": {
+    "button": false,
+  },
+  "terminal": {
+    "show_count_badge": true,
+    "toolbar": {
+      "breadcrumbs": true,
+    },
+  },
+  "session": {
+    "trust_all_worktrees": true,
+  },
+}
